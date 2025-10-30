@@ -1,0 +1,85 @@
+# Multi-stage Dockerfile for API Template
+# Optimized for local development with efficient caching
+
+# Define application directory and user
+ARG APP_DIR=/src
+ARG APP_USER=appuser
+ARG APP_UID=1000
+ARG APP_GID=1000
+
+# Build stage
+FROM python:3.13-slim AS builder
+
+# Redeclare ARGs after FROM
+ARG APP_DIR
+
+# Set environment variables for build
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Install system dependencies and UV in a single layer for better caching
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    curl \
+    git \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir uv
+
+# Create app directory
+WORKDIR ${APP_DIR}
+
+# Copy only dependency files first (better layer caching)
+COPY pyproject.toml uv.lock README.md ./
+
+# Install dependencies using UV (much faster than pip)
+# This layer will be cached unless pyproject.toml or uv.lock change
+RUN uv sync --no-dev
+
+# Production stage
+FROM python:3.13-slim AS production
+
+# Redeclare ARGs after FROM
+ARG APP_DIR
+ARG APP_USER
+ARG APP_UID
+ARG APP_GID
+
+# Set environment variables
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PATH="${APP_DIR}/.venv/bin:$PATH" \
+    PORT=8080 \
+    HOST=0.0.0.0
+
+# Install runtime system dependencies in a single layer
+RUN apt-get update && apt-get install -y \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# Create non-root user and app directory in a single layer
+RUN groupadd --gid "${APP_GID}" "${APP_USER}" \
+    && useradd --uid "${APP_UID}" --gid "${APP_USER}" --shell /bin/bash --create-home "${APP_USER}" \
+    && mkdir -p "${APP_DIR}" \
+    && chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
+
+# Set working directory
+WORKDIR ${APP_DIR}
+
+# Copy virtual environment from builder stage
+COPY --from=builder --chown="${APP_USER}:${APP_USER}" "${APP_DIR}/.venv" "${APP_DIR}/.venv"
+
+# Copy application code (this layer changes most frequently)
+COPY --chown="${APP_USER}:${APP_USER}" app/ "${APP_DIR}/app/"
+
+# Switch to non-root user
+USER ${APP_USER}
+
+# Expose port (Cloud Run will set PORT environment variable)
+EXPOSE $PORT
+
+# Command to run the application
+CMD uvicorn app.main:app --host ${HOST} --port ${PORT}
